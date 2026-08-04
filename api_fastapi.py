@@ -191,6 +191,7 @@ def create_fastapi_app(
     <span id="systemStatus" class="status-badge status-ok">System Online</span>
     <span id="faultCount" class="status-badge status-ok">0 Active Faults</span>
     <button class="btn btn-ghost" id="sidebarToggle" style="display:none;">☰ Tickets</button>
+    <button class="btn btn-danger" onclick="resetDemo()">Reset Demo</button>
     <button class="btn btn-primary" onclick="refreshAll()">⟳ Refresh</button>
   </div>
 </header>
@@ -240,9 +241,11 @@ def create_fastapi_app(
 let map, faultLayer, poleLayer, dtLayer;
 let tickets = [], anomalies = [], poles = [], dts = {}, outages = [];
 
-function init() {
+async function init() {
   initMap();
-  refreshAll();
+  // This is an intentionally stateless shared demo: opening/reloading the
+  // console begins a clean run rather than displaying a previous user's data.
+  await resetDemo(false);
   setInterval(refreshAll, 15000);
   document.getElementById('sidebarToggle').addEventListener('click', () => {
     document.getElementById('sidePane').classList.toggle('open');
@@ -264,8 +267,8 @@ function initMap() {
   dtLayer = L.layerGroup().addTo(map);
 }
 
-async function api(path) {
-  const res = await fetch(path);
+async function api(path, options = {}) {
+  const res = await fetch(path, options);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return res.json();
 }
@@ -293,6 +296,18 @@ async function refreshAll() {
     console.error(e);
     document.getElementById('systemStatus').textContent = 'Error';
     document.getElementById('systemStatus').className = 'status-badge status-crit';
+  }
+}
+
+async function resetDemo(confirmReset = true) {
+  if (confirmReset && !confirm('Reset the shared demo? This clears all tickets, anomalies, outages, and simulator logs.')) return;
+  try {
+    const res = await api('/api/reset', {method: 'POST'});
+    document.getElementById('simLog').innerHTML = '';
+    if (confirmReset) logSim(`Demo reset: ${res.seeded_poles} poles restored to the seeded state`, 'ok');
+    await refreshAll();
+  } catch (e) {
+    logSim('Reset failed: ' + e.message, 'err');
   }
 }
 
@@ -646,6 +661,43 @@ async function injectOutage() {
     async def list_anomalies():
         with _anomalies_lock:
             return list(_anomalies)
+
+    @app.post("/api/reset")
+    async def reset_demo():
+        """Restore the shared in-memory demo to its seeded, no-fault state."""
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        with pipeline.lock:
+            pipeline.seq_seen.clear()
+            pipeline.scheduled_outages.clear()
+            for snapshot in pipeline.snapshots.values():
+                snapshot.device_id = None
+                snapshot.state = PoleState.UNKNOWN
+                snapshot.last_seq = -1
+                snapshot.last_event = "none"
+                snapshot.last_ts = epoch
+                snapshot.last_received = epoch
+                snapshot.firmware = "unknown"
+                snapshot.battery_mv = 0
+                snapshot.rssi = 0
+
+            simulator.active_faults.clear()
+            simulator.scheduled_outages.clear()
+            for device_id in simulator.seq_counters:
+                simulator.seq_counters[device_id] = 0
+            simulator.current_time = datetime.now(timezone.utc)
+
+            seed_messages = simulator.generate_heartbeats(
+                duration_min=15,
+                energized_poles=set(simulator.poles_by_id),
+            )
+            seeded = _ingest_messages(seed_messages)
+
+        with ticket_manager.lock:
+            ticket_manager.tickets.clear()
+        with _anomalies_lock:
+            _anomalies.clear()
+        _fault_counter[0] = 0
+        return {"ok": True, "seeded_poles": seeded}
 
     @app.post("/api/telemetry")
     async def ingest_telemetry(msg: TelemetryIn):
