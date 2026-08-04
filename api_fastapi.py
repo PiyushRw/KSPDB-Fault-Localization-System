@@ -240,6 +240,7 @@ def create_fastapi_app(
 <script>
 let map, faultLayer, poleLayer, dtLayer;
 let tickets = [], anomalies = [], poles = [], dts = {}, outages = [];
+let refreshGeneration = 0;
 
 async function init() {
   initMap();
@@ -274,6 +275,7 @@ async function api(path, options = {}) {
 }
 
 async function refreshAll() {
+  const generation = ++refreshGeneration;
   try {
     document.getElementById('systemStatus').textContent = 'Loading...';
     document.getElementById('systemStatus').className = 'status-badge status-warn';
@@ -284,6 +286,9 @@ async function refreshAll() {
       api('/api/outages'),
       api('/api/anomalies')
     ]);
+    // A polling request can finish after an action-triggered refresh. Ignore
+    // stale responses so they cannot overwrite newer tickets or map bounds.
+    if (generation !== refreshGeneration) return;
     tickets = ticketsData;
     poles = polesData;
     dts = dtsData;
@@ -484,9 +489,11 @@ async function injectFault() {
       body = {feeder_id: feeder};
     }
     const res = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
-    logSim(`Injected ${type} fault: ${JSON.stringify(body)}`, 'ok');
-    setTimeout(refreshAll, 1000);
+    const detected = data.detected_faults || 0;
+    logSim(`Injected ${type} fault: ${JSON.stringify(body)}. ${detected} fault ticket(s) created.`, detected ? 'ok' : 'warn');
+    await refreshAll();
   } catch (e) { logSim('Error: ' + e.message, 'err'); }
 }
 
@@ -495,9 +502,10 @@ async function injectRepair() {
   if (!fid) { logSim('Fault ID required', 'err'); return; }
   try {
     const res = await fetch('/api/sim/repair', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({fault_id: fid})});
+    if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
     logSim(`Injected repair for ${fid}`, 'ok');
-    setTimeout(refreshAll, 1000);
+    await refreshAll();
   } catch (e) { logSim('Error: ' + e.message, 'err'); }
 }
 
@@ -511,8 +519,10 @@ async function injectOutage() {
     const start = new Date(Date.now() + startMin * 60000).toISOString();
     const end = new Date(Date.now() + (startMin + durMin) * 60000).toISOString();
     const res = await fetch('/api/sim/outage', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({scope, target_id: target, start, end, reason:'Simulated outage'})});
+    if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
     logSim(`Added ${scope} outage for ${target}`, 'ok');
+    await refreshAll();
   } catch (e) { logSim('Error: ' + e.message, 'err'); }
 }
 </script>
@@ -726,6 +736,16 @@ async function injectOutage() {
                 accepted += 1
         return accepted
 
+    def _detect_now():
+        """Create tickets immediately after a simulator action.
+
+        The background detector remains as a safety net for normal telemetry,
+        but simulator controls should update the map and ticket list together.
+        """
+        faults, anomalies = pipeline.run_detection()
+        _on_detection(faults, anomalies)
+        return len(faults)
+
     @app.post("/api/sim/fault/span")
     async def sim_span_fault(data: dict = Body(...)):
         upstream = data.get("upstream_pole", "")
@@ -744,12 +764,14 @@ async function injectOutage() {
         msgs = simulator.generate_fault_messages(fault)
         msgs = simulator.add_noise(msgs)
         accepted = _ingest_messages(msgs)
+        detected_faults = _detect_now()
         return {
             "ok": True,
             "fault_id": fault_id,
             "affected_poles": len(affected),
             "messages_generated": len(msgs),
             "messages_accepted": accepted,
+            "detected_faults": detected_faults,
             "message": f"Span fault {fault_id} injected: {upstream}->{downstream}, {len(affected)} poles affected",
         }
 
@@ -769,12 +791,14 @@ async function injectOutage() {
         msgs = simulator.generate_fault_messages(fault)
         msgs = simulator.add_noise(msgs)
         accepted = _ingest_messages(msgs)
+        detected_faults = _detect_now()
         return {
             "ok": True,
             "fault_id": fault_id,
             "affected_poles": len(affected),
             "messages_generated": len(msgs),
             "messages_accepted": accepted,
+            "detected_faults": detected_faults,
             "message": f"DT fault {fault_id} injected on {dt_id}, {len(affected)} poles affected",
         }
 
@@ -793,12 +817,14 @@ async function injectOutage() {
         msgs = simulator.generate_fault_messages(fault)
         msgs = simulator.add_noise(msgs)
         accepted = _ingest_messages(msgs)
+        detected_faults = _detect_now()
         return {
             "ok": True,
             "fault_id": fault_id,
             "affected_poles": len(affected),
             "messages_generated": len(msgs),
             "messages_accepted": accepted,
+            "detected_faults": detected_faults,
             "message": f"Feeder fault {fault_id} injected on {feeder_id}, {len(affected)} poles affected",
         }
 
