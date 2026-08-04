@@ -1,0 +1,77 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+venv/
+env/
+.env/
+.venv/
+ENV/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+
+# Testing & coverage
+.pytest_cache/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+
+# IDE & editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Environment variables (may contain secrets)
+.env
+*.env.local
+
+# Logs
+*.log
+uvicorn_test.log
+uvicorn_err.log
+logs/
+
+# Docker
+.dockerignore
+
+# Data files (generated at runtime — committed only as seed examples)
+# Uncomment below to ignore generated CSVs/JSON entirely:
+# data/poles.csv
+# data/dts.csv
+# data/ground_truth.json
+
+# Byte-compiled / optimized files
+*.so
+*.dll
+
+# Jupyter notebooks checkpoints
+.ipynb_checkpoints/
+
+# mypy / pyright type checkers
+.mypy_cache/
+.pyright/
+
+# OS-specific
+.DS_Store
+ehthumbs.db
+Desktop.ini
+
+*.log
+*.md
