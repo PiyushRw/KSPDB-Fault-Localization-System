@@ -83,7 +83,7 @@ https://kspdb-fault-console.onrender.com/
 
 ### Demo Video
 
-https://YOUR-DEMO-VIDEO
+https://drive.google.com/file/d/1WTFUS1P77_VayReRLhHiZz8QgbfHZ4Sk/view?usp=sharing
 
 > **Deployment Note**
 >
