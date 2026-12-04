@@ -2,11 +2,12 @@
 Phase 4/5: FastAPI-based REST API + UI
 Replaces Flask with FastAPI for better async support and reliability.
 """
+import asyncio
 import json
 import os
 import sys
-import threading
-import time
+import uuid
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, HTTPException, Body
 from fastapi.responses import HTMLResponse
@@ -16,12 +17,12 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta, timezone
 
 # Import our existing modules
-from tickets import TicketManager, TicketStatus, Ticket
-from ingest import IngestPipeline, PoleState, DetectorLoop
-from localize import Fault, PoleRec
+from tickets import TicketManager, TicketStatus
+from ingest import IngestPipeline, PoleState
+from localize import PoleRec
 from generate_network import generate_network
 from simulator import (
-    TelemetrySimulator, FaultScenario, ScheduledOutage as SimOutage,
+    TelemetrySimulator,
     create_span_fault, create_dt_fault, create_feeder_fault, create_scheduled_outage,
 )
 from ingest import ScheduledOutage as IngestOutage
@@ -80,7 +81,29 @@ def create_fastapi_app(
     simulator: TelemetrySimulator,
     ground_truth: dict,
 ) -> FastAPI:
-    app = FastAPI(title="KSPDB Fault Console API", version="1.0.0")
+    async def reconcile():
+        while True:
+            await asyncio.sleep(10)
+            _detect_now()
+            for ticket in ticket_manager.list_tickets(TicketStatus.RESOLVED):
+                try:
+                    ticket_manager.verify(ticket.ticket_id)
+                    ticket_manager.close(ticket.ticket_id)
+                except ValueError:
+                    pass  # Still waiting for telemetry.
+
+    @asynccontextmanager
+    async def lifespan(app):
+        task = asyncio.create_task(reconcile())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    app = FastAPI(title="KSPDB Fault Console API", version="1.0.0", lifespan=lifespan)
+    _anomalies = []
 
     # Fault counter for generating unique IDs
     _fault_counter = [0]
@@ -339,7 +362,7 @@ function renderTickets() {
   }
   const sorted = [...tickets].sort((a,b) => {
     const order = {detected:0, acknowledged:1, crew_assigned:2, resolved:3, verified:4, closed:5};
-    return (order[a.status]||99) - (order[b.status]||99);
+    return (order[a.status] ?? 99) - (order[b.status] ?? 99);
   });
   container.innerHTML = sorted.map(t => ticketCard(t)).join('');
 }
@@ -375,21 +398,35 @@ function renderOutages() {
     container.innerHTML = '<div style="padding:20px;text-align:center;color:#64748b">No scheduled outages</div>';
     return;
   }
+  const escape = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
   container.innerHTML = outages.map(o => `
     <div class="ticket-card">
       <div class="ticket-header">
         <span class="ticket-id">${o.outage_id}</span>
-        <span class="ticket-status status-${o.cancelled ? 'closed' : 'detected'}">${o.cancelled ? 'Cancelled' : 'Active'}</span>
+        <span class="ticket-status status-${o.status === 'active' ? 'detected' : 'closed'}">${escape(o.status)}</span>
       </div>
       <div class="ticket-main">
-        <span class="ticket-span">${o.scope.toUpperCase()}: ${o.target_id}</span>
+        <span class="ticket-span">${escape(o.scope.toUpperCase())}: ${escape(o.target_id)}</span>
         <div class="ticket-meta">
           <span class="meta-item">📅 ${new Date(o.start).toLocaleString()}</span>
           <span class="meta-item">⏱️ ${new Date(o.end).toLocaleString()}</span>
         </div>
-        <div style="font-size:0.7rem;color:#94a3b8;margin-top:4px">${o.reason}</div>
+        <div style="font-size:0.7rem;color:#94a3b8;margin-top:4px">${escape(o.reason)}</div>
+        ${['scheduled', 'active', 'buffered'].includes(o.status) ? `<button class="btn btn-ghost" data-cancel-outage="${escape(o.outage_id)}">Cancel outage</button>` : ''}
       </div>
     </div>`).join('');
+  container.querySelectorAll('[data-cancel-outage]').forEach(button => {
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      const id = button.dataset.cancelOutage;
+      try {
+        await api(`/api/outages/${encodeURIComponent(id)}/cancel`, {method:'POST'});
+        logSim(`Cancelled outage ${id}`, 'ok');
+        await refreshAll();
+      } catch (e) { logSim('Cancellation failed: ' + e.message, 'err'); }
+      finally { button.disabled = false; }
+    });
+  });
 }
 
 function renderAnomalies() {
@@ -492,7 +529,8 @@ async function injectFault() {
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
     const detected = data.detected_faults || 0;
-    logSim(`Injected ${type} fault: ${JSON.stringify(body)}. ${detected} fault ticket(s) created.`, detected ? 'ok' : 'warn');
+    document.getElementById('repairFaultId').value = data.fault_id;
+    logSim(`Injected ${type} fault ${data.fault_id}. ${detected} fault(s) detected.`, detected ? 'ok' : 'warn');
     await refreshAll();
   } catch (e) { logSim('Error: ' + e.message, 'err'); }
 }
@@ -504,7 +542,7 @@ async function injectRepair() {
     const res = await fetch('/api/sim/repair', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({fault_id: fid})});
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
-    logSim(`Injected repair for ${fid}`, 'ok');
+    logSim(data.message, data.closed_tickets.length ? 'ok' : 'warn');
     await refreshAll();
   } catch (e) { logSim('Error: ' + e.message, 'err'); }
 }
@@ -512,9 +550,12 @@ async function injectRepair() {
 async function injectOutage() {
   const scope = document.getElementById('outageScope').value;
   const target = document.getElementById('outageTarget').value;
-  const startMin = parseInt(document.getElementById('outageStart').value) || 5;
-  const durMin = parseInt(document.getElementById('outageDur').value) || 60;
+  const startMin = document.getElementById('outageStart').valueAsNumber;
+  const durMin = document.getElementById('outageDur').valueAsNumber;
   if (!target) { logSim('Target ID required', 'err'); return; }
+  if (!Number.isFinite(startMin) || startMin < 0 || !Number.isFinite(durMin) || durMin <= 0) {
+    logSim('Enter a nonnegative start delay and a positive duration.', 'err'); return;
+  }
   try {
     const start = new Date(Date.now() + startMin * 60000).toISOString();
     const end = new Date(Date.now() + (startMin + durMin) * 60000).toISOString();
@@ -615,6 +656,8 @@ async function injectOutage() {
             return {"ok": True, "ticket_id": t.ticket_id, "status": t.status.value}
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        except KeyError:
+            raise HTTPException(status_code=404, detail="not found")
 
     @app.get("/api/poles", response_model=List[PoleOut])
     async def list_poles():
@@ -653,6 +696,7 @@ async function injectOutage() {
 
     @app.get("/api/outages")
     async def list_outages():
+        now = datetime.now(timezone.utc)
         with pipeline.lock:
             return [
                 {
@@ -663,14 +707,14 @@ async function injectOutage() {
                     "end": o.end.isoformat(),
                     "reason": o.reason,
                     "cancelled": o.cancelled,
+                    "status": o.status_at(now),
                 }
                 for o in pipeline.scheduled_outages
             ]
 
     @app.get("/api/anomalies")
     async def list_anomalies():
-        with _anomalies_lock:
-            return list(_anomalies)
+        return list(_anomalies)
 
     @app.post("/api/reset")
     async def reset_demo():
@@ -704,8 +748,7 @@ async function injectOutage() {
 
         with ticket_manager.lock:
             ticket_manager.tickets.clear()
-        with _anomalies_lock:
-            _anomalies.clear()
+        _anomalies.clear()
         _fault_counter[0] = 0
         return {"ok": True, "seeded_poles": seeded}
 
@@ -717,7 +760,7 @@ async function injectOutage() {
     # ----------------------------------------------------------------
     # Simulator endpoints — wired to the REAL TelemetrySimulator
     # ----------------------------------------------------------------
-    def _ingest_messages(msgs):
+    def _ingest_messages(msgs, accepted_poles=None):
         """Feed a list of TelemetryMsg objects into the pipeline."""
         accepted = 0
         for m in msgs:
@@ -734,6 +777,8 @@ async function injectOutage() {
             })
             if ok:
                 accepted += 1
+                if accepted_poles is not None:
+                    accepted_poles.add(m.pole_id)
         return accepted
 
     def _detect_now():
@@ -743,7 +788,12 @@ async function injectOutage() {
         but simulator controls should update the map and ticket list together.
         """
         faults, anomalies = pipeline.run_detection()
-        _on_detection(faults, anomalies)
+        for fault in faults:
+            ticket_manager.create_from_fault(fault)
+        _anomalies[:] = [
+            {"pole_id": pole_id, "reason": "Uncorroborated or inconsistent pole state; held for review."}
+            for pole_id in sorted(anomalies)
+        ]
         return len(faults)
 
     @app.post("/api/sim/fault/span")
@@ -844,16 +894,11 @@ async function injectOutage() {
             raise HTTPException(status_code=404, detail=f"No active fault with id '{fault_id}'")
         # Repair it: set end_time and generate restoration messages
         simulator.repair_fault(fault_id, now)
-        msgs = simulator.generate_fault_messages(target_fault)
-        # generate_fault_messages will produce boot/power_restored because end_time is now set
-        # Filter to only restoration messages (those at or after end_time)
-        restore_msgs = [m for m in msgs if m.true_wall_time >= now - timedelta(seconds=30)]
-        accepted = _ingest_messages(restore_msgs)
-        restored_poles = {
-            m.pole_id for m in restore_msgs
-            if m.event in ("boot", "power_restored") and m.energized
-        }
+        restore_msgs = simulator.generate_restoration_messages(target_fault)
+        restored_poles = set()
+        accepted = _ingest_messages(restore_msgs, restored_poles)
         closed_tickets = ticket_manager.close_restored_tickets(restored_poles)
+        _detect_now()
         return {
             "ok": True,
             "fault_id": fault_id,
@@ -868,14 +913,20 @@ async function injectOutage() {
         scope = data.get("scope", "feeder")
         target_id = data.get("target_id", "")
         reason = data.get("reason", "Scheduled outage")
-        if not target_id:
-            raise HTTPException(status_code=400, detail="target_id required")
+        if (scope not in ('feeder', 'dt') or not isinstance(target_id, str)
+                or not any(target_id == (p.feeder_id if scope == 'feeder' else p.dt_id)
+                           for p in pipeline.poles_by_id.values())):
+            raise HTTPException(status_code=400, detail="scope and target_id must identify a known feeder or DT")
+        if not isinstance(reason, str):
+            raise HTTPException(status_code=400, detail="reason must be text")
         try:
             start = datetime.fromisoformat(data["start"].replace("Z", "+00:00"))
             end = datetime.fromisoformat(data["end"].replace("Z", "+00:00"))
-        except (KeyError, ValueError):
+        except (AttributeError, KeyError, ValueError):
             raise HTTPException(status_code=400, detail="start and end ISO timestamps required")
-        outage_id = f"OUT-{int(time.time())}"
+        if start.utcoffset() is None or end.utcoffset() is None or end <= start:
+            raise HTTPException(status_code=400, detail="start and end require timezones and end must follow start")
+        outage_id = f"OUT-{uuid.uuid4().hex[:12]}"
         # Register in simulator
         sim_outage_obj = create_scheduled_outage(outage_id, scope, target_id, start, end, reason)
         simulator.add_scheduled_outage(sim_outage_obj)
@@ -884,11 +935,28 @@ async function injectOutage() {
             outage_id=outage_id, scope=scope, target_id=target_id,
             start=start, end=end, reason=reason,
         ))
+        _detect_now()
         return {
             "ok": True,
             "outage_id": outage_id,
             "message": f"{scope} outage for {target_id}: {start.isoformat()} to {end.isoformat()}",
         }
+
+    @app.post("/api/outages/{outage_id}/cancel")
+    async def cancel_outage(outage_id: str):
+        with pipeline.lock:
+            outage = next((o for o in pipeline.scheduled_outages if o.outage_id == outage_id), None)
+            if outage is None:
+                raise HTTPException(status_code=404, detail="outage not found")
+            if outage.status_at(datetime.now(timezone.utc)) == 'expired':
+                raise HTTPException(status_code=409, detail="outage already expired")
+            outage.cancelled = True
+            for simulated in simulator.scheduled_outages:
+                if simulated.outage_id == outage_id:
+                    simulated.cancelled = True
+                    break
+        _detect_now()
+        return {"outage_id": outage_id, "status": "cancelled"}
 
     return app
 
@@ -973,29 +1041,6 @@ for _m in _seed_msgs:
         _seed_accepted += 1
 print(f"  Ingested {_seed_accepted} seed messages — poles are now LIVE")
 
-# Wire detection callback: faults -> tickets
-def _on_detection(faults, anomalies):
-    for f in faults:
-        _ticket_mgr.create_from_fault(f)
-    with _anomalies_lock:
-        _anomalies[:] = [
-            {
-                "pole_id": pole_id,
-                "reason": "Uncorroborated or physically inconsistent pole state — held for review, not ticketed.",
-            }
-            for pole_id in sorted(set(anomalies))
-        ]
-
-# Start background detector loop (every 10 sec)
-_anomalies: list[dict] = []
-_anomalies_lock = threading.Lock()
-
-_detector = DetectorLoop(_pipeline, interval_sec=10)
-_detector.set_callback(_on_detection)
-_detector.start()
-
-# Start auto-verification loop (resolved tickets -> verified via telemetry)
-_ticket_mgr.start_auto_verify(interval_sec=5)
 
 # Create the module-level `app` object that uvicorn imports
 app = create_fastapi_app(_pipeline, _ticket_mgr, _simulator, _ground_truth)

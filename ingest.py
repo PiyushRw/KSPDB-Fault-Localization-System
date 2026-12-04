@@ -33,6 +33,8 @@ from enum import Enum
 # Import our localizer
 from localize import localize, Fault, PoleRec
 
+OUTAGE_BUFFER = timedelta(minutes=45)
+
 class PoleState(Enum):
     LIVE = "live"
     DARK = "dark"
@@ -55,6 +57,7 @@ class PoleSnapshot:
     firmware: str
     battery_mv: int
     rssi: int
+    revision: int = 0
 
 @dataclass
 class ScheduledOutage:
@@ -66,6 +69,17 @@ class ScheduledOutage:
     reason: str
     cancelled: bool = False
 
+    def status_at(self, at_time: datetime) -> str:
+        if self.cancelled:
+            return "cancelled"
+        if at_time >= self.end + OUTAGE_BUFFER:
+            return "expired"
+        if self.start <= at_time < self.end:
+            return "active"
+        if self.start - OUTAGE_BUFFER <= at_time:
+            return "buffered"
+        return "scheduled"
+
 class IngestPipeline:
     def __init__(self, poles: list[PoleRec], dt_positions: dict):
         """
@@ -76,6 +90,7 @@ class IngestPipeline:
         self.dt_positions = dt_positions
         self.snapshots: dict[str, PoleSnapshot] = {}
         self.seq_seen: dict[str, int] = {}  # device_id -> highest seq seen
+        self.revision = 0
         self.scheduled_outages: list[ScheduledOutage] = []
         self.lock = threading.RLock()
 
@@ -132,6 +147,8 @@ class IngestPipeline:
 
             snap = self.snapshots.get(pole_id)
             if snap:
+                self.revision += 1
+                snap.revision = self.revision
                 snap.device_id = device_id
                 snap.state = PoleState.LIVE if energized else PoleState.DARK
                 snap.last_seq = seq
@@ -150,9 +167,7 @@ class IngestPipeline:
     def _is_in_scheduled_outage(self, pole_id: str, at_time: datetime) -> bool:
         """Check if pole is covered by any active scheduled outage (with 45-min buffer)."""
         for so in self.scheduled_outages:
-            buf_start = so.start - timedelta(minutes=45)
-            buf_end = so.end + timedelta(minutes=45)
-            if not (buf_start <= at_time <= buf_end):
+            if so.status_at(at_time) not in ("active", "buffered"):
                 continue
             if so.scope == 'feeder' and self.snapshots[pole_id].feeder_id == so.target_id:
                 return True

@@ -8,9 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements first for better caching
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Copy requirements and test extras
+COPY requirements.txt requirements-test.txt .
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-test.txt
 
 # Copy application code
 COPY . .
@@ -21,5 +21,6 @@ RUN mkdir -p /app/data && python generate_network.py /app/data
 # Expose port
 EXPOSE 5000
 
-# Run the FastAPI app — uvicorn imports api_fastapi and finds the module-level `app`
-CMD ["uvicorn", "api_fastapi:app", "--host", "0.0.0.0", "--port", "5000"]
+# Default command runs the test suite; override to run the API.
+# uvicorn imports api_fastapi and finds the module-level `app`
+CMD ["python", "-m", "unittest", "discover", "-v"]

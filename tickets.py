@@ -20,6 +20,8 @@ from typing import Optional, Callable
 from ingest import IngestPipeline, PoleState
 from localize import Fault
 
+RESTORATION_MAX_AGE = timedelta(minutes=30)  # Two heartbeat intervals.
+
 class TicketStatus(Enum):
     DETECTED = "detected"
     ACKNOWLEDGED = "acknowledged"
@@ -44,8 +46,21 @@ class Ticket:
     notes: list[str] = field(default_factory=list)
     # For verification: the poles that must come back live
     affected_poles: list[str] = field(default_factory=list)
+    detection_revision: int = 0
 
-    def can_transition(self, new_status: TicketStatus, pipeline: IngestPipeline) -> tuple[bool, str]:
+    def has_restoration_evidence(self, pipeline: IngestPipeline) -> bool:
+        now = datetime.now(timezone.utc)
+        with pipeline.lock:
+            return bool(self.affected_poles) and all(
+                (snap := pipeline.snapshots.get(pole_id)) is not None
+                and snap.state == PoleState.LIVE
+                and snap.revision > self.detection_revision
+                and self.created_at <= snap.last_received <= now
+                and now - snap.last_received <= RESTORATION_MAX_AGE
+                for pole_id in self.affected_poles
+            )
+
+    def can_transition(self, new_status: TicketStatus, pipeline: Optional[IngestPipeline]) -> tuple[bool, str]:
         """Check if transition is valid. For VERIFIED, check telemetry."""
         if self.status == TicketStatus.DETECTED and new_status == TicketStatus.ACKNOWLEDGED:
             return True, ""
@@ -54,18 +69,15 @@ class Ticket:
         if self.status == TicketStatus.CREW_ASSIGNED and new_status == TicketStatus.RESOLVED:
             return True, ""
         if self.status == TicketStatus.RESOLVED and new_status == TicketStatus.VERIFIED:
-            # HARD REQUIREMENT: verify from telemetry
-            still_dark = [p for p in self.affected_poles
-                         if pipeline.snapshots.get(p) and pipeline.snapshots[p].state == PoleState.DARK]
-            if still_dark:
-                return False, f"Cannot verify: {len(still_dark)} poles still dark (e.g., {still_dark[:3]})"
+            if pipeline is None or not self.has_restoration_evidence(pipeline):
+                return False, "Cannot verify: every affected pole needs fresh live telemetry received after detection"
             return True, ""
         if self.status == TicketStatus.VERIFIED and new_status == TicketStatus.CLOSED:
             return True, ""
         return False, f"Invalid transition {self.status.value} -> {new_status.value}"
 
     def transition(self, new_status: TicketStatus, user: str = "operator", pipeline: Optional[IngestPipeline] = None):
-        ok, reason = self.can_transition(new_status, pipeline) if pipeline else (True, "")
+        ok, reason = self.can_transition(new_status, pipeline)
         if not ok:
             raise ValueError(reason)
         self.status = new_status
@@ -93,7 +105,7 @@ class TicketManager:
 
     def create_from_fault(self, fault: Fault) -> Ticket:
         """Create a new ticket from a detected fault. Deduplicate by fault signature."""
-        with self.lock:
+        with self.lock, self.pipeline.lock:
             # Check if we already have a ticket for this exact fault
             for existing in self.tickets.values():
                 if (existing.fault.upstream_pole == fault.upstream_pole and
@@ -102,13 +114,14 @@ class TicketManager:
                     existing.status not in (TicketStatus.VERIFIED, TicketStatus.CLOSED)):
                     return existing  # Return existing active ticket
 
-            ticket_id = f"TKT-{fault.fault_id}-{int(time.time())}"
+            ticket_id = f"TKT-{fault.fault_id}-{uuid.uuid4().hex[:12]}"
             ticket = Ticket(
                 ticket_id=ticket_id,
                 fault=fault,
                 status=TicketStatus.DETECTED,
                 created_at=datetime.now(timezone.utc),
-                affected_poles=fault.dark_poles
+                affected_poles=fault.dark_poles,
+                detection_revision=self.pipeline.revision,
             )
             self.tickets[ticket_id] = ticket
             return ticket
@@ -132,8 +145,8 @@ class TicketManager:
     def assign_crew(self, ticket_id: str, crew_id: str, user: str = "operator") -> Ticket:
         with self.lock:
             t = self.tickets[ticket_id]
-            t.crew_id = crew_id
             t.transition(TicketStatus.CREW_ASSIGNED, user)
+            t.crew_id = crew_id
             return t
 
     def resolve(self, ticket_id: str, user: str = "lineman") -> Ticket:
@@ -144,7 +157,7 @@ class TicketManager:
 
     def verify(self, ticket_id: str) -> Ticket:
         """Verify from telemetry. Called by auto-verification loop."""
-        with self.lock:
+        with self.lock, self.pipeline.lock:
             t = self.tickets[ticket_id]
             t.transition(TicketStatus.VERIFIED, "system", self.pipeline)
             return t
@@ -164,18 +177,11 @@ class TicketManager:
         treating the repair button itself as proof of restoration.
         """
         closed = []
-        with self.lock:
+        with self.lock, self.pipeline.lock:
             for ticket in self.tickets.values():
                 if ticket.status in (TicketStatus.VERIFIED, TicketStatus.CLOSED):
                     continue
-                if not ticket.affected_poles or not set(ticket.affected_poles).issubset(restored_poles):
-                    continue
-                still_dark = [
-                    pole_id for pole_id in ticket.affected_poles
-                    if self.pipeline.snapshots.get(pole_id)
-                    and self.pipeline.snapshots[pole_id].state == PoleState.DARK
-                ]
-                if still_dark:
+                if restored_poles.isdisjoint(ticket.affected_poles) or not ticket.has_restoration_evidence(self.pipeline):
                     continue
                 if ticket.status == TicketStatus.DETECTED:
                     ticket.transition(TicketStatus.ACKNOWLEDGED, "simulator", self.pipeline)

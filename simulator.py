@@ -250,19 +250,23 @@ class TelemetrySimulator:
                 msgs.append(self._make_msg(dev, EventType.POWER_LOST, False, msg_time))
 
         # RESTORATION messages (if repaired)
-        if fault.end_time:
-            for pole_id in affected:
-                dev = self.devices.get(self.poles_by_id[pole_id].device_id)
-                if not dev or not dev.is_online:
-                    continue
-                # boot then power_restored within ~20 sec
-                boot_delay = self.rng.randint(0, 10)
-                boot_time = fault.end_time + timedelta(seconds=boot_delay)
-                msgs.append(self._make_msg(dev, EventType.BOOT, True, boot_time))
-                rest_delay = self.rng.randint(5, 20)
-                rest_time = fault.end_time + timedelta(seconds=rest_delay)
-                msgs.append(self._make_msg(dev, EventType.POWER_RESTORED, True, rest_time))
+        msgs.extend(self.generate_restoration_messages(fault))
+        return msgs
 
+    def generate_restoration_messages(self, fault: FaultScenario) -> list[TelemetryMsg]:
+        if fault.end_time is None:
+            return []
+        msgs = []
+        for pole_id in sorted(fault.affected_poles):
+            dev = self.devices.get(self.poles_by_id[pole_id].device_id)
+            if not dev or not dev.is_online or not self._is_pole_energized(pole_id, fault.end_time):
+                continue
+            boot_delay = self.rng.randint(0, 10)
+            rest_delay = self.rng.randint(max(5, boot_delay + 1), 20)
+            for event, delay in ((EventType.BOOT, boot_delay), (EventType.POWER_RESTORED, rest_delay)):
+                event_time = fault.end_time + timedelta(seconds=delay)
+                if self._is_pole_energized(pole_id, event_time):
+                    msgs.append(self._make_msg(dev, event, True, event_time))
         return msgs
 
     # ------------------------------------------------------------
@@ -307,7 +311,8 @@ class TelemetrySimulator:
                      faults: list[FaultScenario] = None,
                      outages: list[ScheduledOutage] = None) -> list[TelemetryMsg]:
         """Run a full scenario and return all messages in arrival order (with noise)."""
-        self.current_time = scenario_start
+        end = scenario_start + timedelta(minutes=duration_min)
+        initial_seq = self.seq_counters.copy()
         if faults:
             for f in faults:
                 self.inject_fault(f)
@@ -317,31 +322,29 @@ class TelemetrySimulator:
 
         # Pre-compute affected poles for each fault
         for f in self.active_faults:
-            self._get_downstream_poles(f)
+            f.affected_poles = self._get_downstream_poles(f)
 
         all_msgs = []
 
-        # 1. Heartbeats for the whole period (from energized poles)
-        # We need to know which poles are energized at each heartbeat time.
-        # Simplified: generate heartbeats in small time slices
-        slice_min = 5
-        for slice_start in range(0, duration_min, slice_min):
-            slice_time = scenario_start + timedelta(minutes=slice_start)
-            # Determine energized poles at this slice
-            energized = set()
-            for pid in self.poles_by_id:
-                if self._is_pole_energized(pid, slice_time):
-                    energized.add(pid)
-            all_msgs.extend(self.generate_heartbeats(slice_min, energized))
+        # Check state at each actual, jittered heartbeat time, not at the device timestamp.
+        self.current_time = scenario_start
+        all_msgs.extend(m for m in self.generate_heartbeats(duration_min, set(self.poles_by_id))
+                        if self._is_pole_energized(m.pole_id, m.true_wall_time))
 
         # 2. Fault messages (power_lost, boot, power_restored)
         for f in self.active_faults:
             all_msgs.extend(self.generate_fault_messages(f, window_min=duration_min))
 
-        # 3. Add noise (duplicates, reorder, stale)
-        all_msgs = self.add_noise(all_msgs, duration_hours=duration_min/60.0)
+        # Sequence numbers follow emission time before delayed copies are added.
+        all_msgs = [m for m in all_msgs if scenario_start <= m.true_wall_time < end]
+        all_msgs.sort(key=lambda m: m.true_wall_time)
+        self.seq_counters = initial_seq
+        for m in all_msgs:
+            m.seq = self._next_seq(m.device_id)
+        self.current_time = end
 
-        # 4. Sort by true_wall_time for deterministic output (but arrival is shuffled)
+        all_msgs = self.add_noise(all_msgs, duration_hours=duration_min/60.0)
+        # Retries can arrive later than the scenario's emission window.
         all_msgs.sort(key=lambda m: m.true_wall_time)
         return all_msgs
 
