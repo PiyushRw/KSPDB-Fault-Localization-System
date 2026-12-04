@@ -48,9 +48,6 @@ uvicorn_test.log
 uvicorn_err.log
 logs/
 
-# Docker
-.dockerignore
-
 # Data files (generated at runtime — committed only as seed examples)
 # Uncomment below to ignore generated CSVs/JSON entirely:
 # data/poles.csv

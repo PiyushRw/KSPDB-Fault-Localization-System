@@ -200,7 +200,19 @@ Verified (Telemetry)
 Closed
 ```
 
-Tickets cannot be verified unless telemetry confirms power has actually been restored.
+Verification requires accepted live telemetry from **every affected pole**, received after ticket creation and no more than 30 minutes old. A repair does not replay power-loss messages or restore poles still covered by another fault or simulated outage. Device timestamps are not used for freshness because device clocks can drift.
+
+Scheduled outages suppress detection for the matching scope from 45 minutes before the start until 45 minutes after the end. Cancel an outage from the Simulator panel to end its suppression immediately; overlapping outages still apply. Cancelling a schedule is not itself evidence of power restoration.
+
+## Offline tests and build
+
+```bash
+python -m pip install -r requirements-test.txt
+python -m unittest discover -v
+docker build -t kspdb-fault-console .
+```
+
+Tests use in-process API calls and simulated telemetry; they do not start a web server.
 
 ---
 
@@ -230,6 +242,8 @@ Tickets cannot be verified unless telemetry confirms power has actually been res
 | POST | `/api/sim/fault/feeder` | Inject feeder fault |
 | POST | `/api/sim/repair` | Repair fault |
 | POST | `/api/sim/outage` | Simulate scheduled outage |
+| GET | `/api/outages` | List schedules and their suppression status |
+| POST | `/api/outages/{outage_id}/cancel` | End suppression for a schedule |
 
 Complete API documentation is available via FastAPI at:
 

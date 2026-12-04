@@ -1,0 +1,3 @@
+-r requirements.txt
+# Starlette 0.35 TestClient still uses the old HTTPX app argument.
+httpx==0.26.0
